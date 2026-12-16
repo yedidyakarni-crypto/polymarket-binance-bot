@@ -25,7 +25,7 @@ let INITIAL_BALANCE = parseFloat(process.env.BET_SIZE_USDC || "50");
 // פרמטרים מותאמים לשוק BTC שעתי (1h) באסטרטגיית קצוות זולים
 let MIN_CHEAP_PRICE = parseFloat(process.env.MIN_CHEAP_PRICE || "0.12");
 let MAX_CHEAP_PRICE = parseFloat(process.env.MAX_CHEAP_PRICE || "0.18");
-let MAX_BTC_DISTANCE = parseFloat(process.env.MAX_BTC_DISTANCE || "250");     // מותאם לתנודתיות של שעה (±$250)
+let MAX_BTC_DISTANCE = parseFloat(process.env.MAX_BTC_DISTANCE || "350"); // עודכן ל-±$350
 let ENTRY_MIN_SECONDS = parseInt(process.env.ENTRY_MIN_SECONDS || "900", 10); // לא נכנסים ב-15 הדקות האחרונות
 let ENTRY_MAX_SECONDS = parseInt(process.env.ENTRY_MAX_SECONDS || "2880", 10); // מחכים 12 דקות מתחילת השעה
 let FIXED_BET_USDC = parseFloat(process.env.FIXED_BET_USDC || "2.0");
@@ -42,6 +42,7 @@ let liveBtcPrice = null;
 let lastBtcUpdateMs = 0;
 let wsIndex = 0;
 let wsConnected = false;
+let lastResearchPollMs = 0;
 
 const strikeCache = new Map();
 
@@ -56,9 +57,12 @@ let stats = {
   missedFills: 0,
   recentTrades: [],
   recentSkips: [],
+  recordedTrades: [], // מסלול מחירים מפורט לכל עסקה שבוצעה
+  hourlyResearch: [], // מחקר מקיף על כל שעה עגולה (כולל שעות שדולגו)
 };
 
 let activePosition = null;
+let currentHourTracker = null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -99,35 +103,37 @@ function buildHourlySlug(bucketStartSec) {
 }
 
 function addRecentTrade(text) {
-  stats.recentTrades.unshift(`[${formatTimeIL()}] ${text}`);
+  stats.recentTrades.unshift(`[${formatTimeIL()}]${text}`);
   if (stats.recentTrades.length > 6) stats.recentTrades.pop();
 }
 
 function addRecentSkip(text) {
-  const short = `[${formatTimeIL()}] ${text}`;
+  const short = `[${formatTimeIL()}]${text}`;
   if (stats.recentSkips[0] === short) return;
   stats.recentSkips.unshift(short);
   if (stats.recentSkips.length > 4) stats.recentSkips.pop();
+}
+
+function saveRecordedTrade(record) {
+  stats.recordedTrades.push(record);
+  if (stats.recordedTrades.length > 150) {
+    stats.recordedTrades.shift();
+  }
 }
 
 const PORT = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Polymarket Strict Realistic Cheap-Edge Bot (BTC 1h) is running.\n");
+    res.end("Polymarket Strict Realistic Cheap-Edge Bot (BTC 1h + Research) is running.\n");
   })
-  .listen(PORT, () => console.log(`HTTP server listening on port ${PORT}`));
-
-async function sendTelegram(text) {
-  if (!TG_TOKEN || !chatId) return;
-  try {
-    await axios.post(
-      `https://api.telegram.org/bot${TG_TOKEN}/sendMessage`,
-      { chat_id: chatId, text },
-      { timeout: 5000 }
-    );
-  } catch (e) {
-    console.error("Telegram send error:", e.message);
+  .listen(PORT, () => console.log(`HTTP server listening on port ${PORT}`));  async function sendTelegram(text) { if (!TG_TOKEN \vert{}\vert{} !chatId) return; const MAX_LEN = 3600; const chunks = []; for (let i = 0; i < text.length; i += MAX_LEN) { chunks.push(text.slice(i, i + MAX_LEN)); } for (const chunk of chunks) { try { await axios.post( `https://api.telegram.org/bot${TG_TOKEN}/sendMessage`,
+        { chat_id: chatId, text: chunk },
+        { timeout: 6000 }
+      );
+    } catch (e) {
+      console.error("Telegram send error:", e.message);
+    }
   }
 }
 
@@ -169,76 +175,7 @@ async function getLiveBtcPrice() {
     return liveBtcPrice;
   }
   try {
-    const res = await axios.get(`${BINANCE_REST}/ticker/price?symbol=BTCUSDT`, { timeout: 3000 });
-    if (res.data && res.data.price) {
-      liveBtcPrice = parseFloat(res.data.price);
-      lastBtcUpdateMs = Date.now();
-      return liveBtcPrice;
-    }
-  } catch (_) {}
-  return liveBtcPrice;
-}
-
-async function getBucketOpenPrice(bucketStartSec) {
-  if (strikeCache.has(bucketStartSec)) {
-    return strikeCache.get(bucketStartSec);
-  }
-  try {
-    const startMs = bucketStartSec * 1000;
-    const res = await axios.get(
-      `${BINANCE_REST}/klines?symbol=BTCUSDT&interval=1h&startTime=${startMs}&limit=1`,
-      { timeout: 3500 }
-    );
-    if (Array.isArray(res.data) && res.data.length > 0) {
-      const openPrice = parseFloat(res.data[0][1]);
-      strikeCache.set(bucketStartSec, openPrice);
-      return openPrice;
-    }
-  } catch (_) {}
-  return null;
-}
-
-function parseEventMarket(event, bucketStartSec) {
-  if (!event || !Array.isArray(event.markets) || event.markets.length === 0) return null;
-  const market = event.markets[0];
-  let outcomes = market.outcomes;
-  let tokenIds = market.clobTokenIds;
-
-  if (typeof outcomes === "string") outcomes = JSON.parse(outcomes);
-  if (typeof tokenIds === "string") tokenIds = JSON.parse(tokenIds);
-  if (!Array.isArray(outcomes) || !Array.isArray(tokenIds) || tokenIds.length < 2) return null;
-
-  let upToken = null;
-  let downToken = null;
-  for (let i = 0; i < outcomes.length; i++) {
-    const label = String(outcomes[i]).toLowerCase();
-    if (label === "up" || label === "yes") upToken = tokenIds[i];
-    if (label === "down" || label === "no") downToken = tokenIds[i];
-  }
-  if (!upToken || !downToken) return null;
-
-  return {
-    slug: event.slug,
-    upToken,
-    downToken,
-    bucketStartSec,
-    bucketEndSec: bucketStartSec + BUCKET_SECONDS,
-  };
-}
-
-async function fetchActiveHourlyMarket(bucketStartSec) {
-  const slug = buildHourlySlug(bucketStartSec);
-  try {
-    const res = await axios.get(`${GAMMA_API}/events?slug=${slug}`, { timeout: 4000 });
-    const event = Array.isArray(res.data) ? res.data[0] : null;
-    const parsed = parseEventMarket(event, bucketStartSec);
-    if (parsed) return parsed;
-  } catch (_) {}
-
-  // גיבוי: חיפוש בין אירועי Bitcoin Up or Down הפעילים שמסתיימים בסוף השעה הנוכחית
-  try {
-    const targetEndIso = new Date((bucketStartSec + BUCKET_SECONDS) * 1000).toISOString();
-    const res = await axios.get(`${GAMMA_API}/events?active=true&closed=false&limit=50`, { timeout: 4500 });
+    const res = await axios.get(`${BINANCE_REST}/ticker/price?symbol=BTCUSDT`, { timeout: 3000 }); if (res.data && res.data.price) { liveBtcPrice = parseFloat(res.data.price); lastBtcUpdateMs = Date.now(); return liveBtcPrice; } } catch (_) {} return liveBtcPrice; }  async function getBucketOpenPrice(bucketStartSec) { if (strikeCache.has(bucketStartSec)) { return strikeCache.get(bucketStartSec); } try { const startMs = bucketStartSec * 1000; const res = await axios.get( `${BINANCE_REST}/klines?symbol=BTCUSDT&interval=1h&startTime=${startMs}&limit=1`, { timeout: 3500 } ); if (Array.isArray(res.data) && res.data.length > 0) { const openPrice = parseFloat(res.data[0][1]); strikeCache.set(bucketStartSec, openPrice); return openPrice; } } catch (_) {} return null; }  function parseEventMarket(event, bucketStartSec) { if (!event \vert{}\vert{} !Array.isArray(event.markets) \vert{}\vert{} event.markets.length === 0) return null; const market = event.markets[0]; let outcomes = market.outcomes; let tokenIds = market.clobTokenIds;  if (typeof outcomes === "string") outcomes = JSON.parse(outcomes); if (typeof tokenIds === "string") tokenIds = JSON.parse(tokenIds); if (!Array.isArray(outcomes) \vert{}\vert{} !Array.isArray(tokenIds) \vert{}\vert{} tokenIds.length < 2) return null;  let upToken = null; let downToken = null; for (let i = 0; i < outcomes.length; i++) { const label = String(outcomes[i]).toLowerCase(); if (label === "up" \vert{}\vert{} label === "yes") upToken = tokenIds[i]; if (label === "down" \vert{}\vert{} label === "no") downToken = tokenIds[i]; } if (!upToken \vert{}\vert{} !downToken) return null;  return { slug: event.slug, upToken, downToken, bucketStartSec, bucketEndSec: bucketStartSec + BUCKET_SECONDS, }; }  async function fetchActiveHourlyMarket(bucketStartSec) { const slug = buildHourlySlug(bucketStartSec); try { const res = await axios.get(`${GAMMA_API}/events?slug=${slug}`, { timeout: 4000 }); const event = Array.isArray(res.data) ? res.data[0] : null; const parsed = parseEventMarket(event, bucketStartSec); if (parsed) return parsed; } catch (_) {}  try { const targetEndIso = new Date((bucketStartSec + BUCKET_SECONDS) * 1000).toISOString(); const res = await axios.get(`${GAMMA_API}/events?active=true&closed=false&limit=50`, { timeout: 4500 });
     const events = Array.isArray(res.data) ? res.data : [];
     for (const ev of events) {
       if (
@@ -311,7 +248,7 @@ function simulateMarketSellSweep(bids, sharesToSell) {
 
 async function initPolymarket() {
   if (DRY_RUN) {
-    console.log("Running BTC 1h bot in STRICT REALISTIC DRY_RUN simulation mode.");
+    console.log("Running BTC 1h bot in STRICT REALISTIC DRY_RUN + RESEARCH mode.");
     return;
   }
   const pk = process.env.POLYMARKET_PRIVATE_KEY;
@@ -394,11 +331,121 @@ async function sellMarketExit(tokenId, size, minPrice) {
   }
 }
 
+// === ניהול מחקר שעה עגולה ===
+function ensureHourTracker(bucketStartSec) {
+  if (!currentHourTracker || currentHourTracker.bucketStartSec !== bucketStartSec) {
+    currentHourTracker = {
+      bucketStartSec,
+      bucketEndSec: bucketStartSec + BUCKET_SECONDS,
+      window: getHourWindowLabel(bucketStartSec),
+      btcOpen: null,
+      btcClose: null,
+      maxBtcMove: 0,
+      minUpAsk: 1,
+      minDownAsk: 1,
+      firstSignal: null, // { elapsedMin, side, ask, btcDiff }
+      postSignalPeakBid: null,
+      postSignalLowBid: null,
+      actionStatus: "NO_SIGNAL", // ENTERED_FILLED | ENTERED_MISSED | SKIPPED_BTC | OUTSIDE_WINDOW | NO_SIGNAL
+    };
+  }
+  return currentHourTracker;
+}
+
+function updateHourTrackerBooks(tracker, nowSec, btcNow, btcOpen, upBook, downBook) {
+  if (!tracker) return;
+  if (btcOpen && !tracker.btcOpen) tracker.btcOpen = btcOpen;
+  if (btcNow && tracker.btcOpen) {
+    const move = Math.abs(btcNow - tracker.btcOpen);
+    if (move > tracker.maxBtcMove) tracker.maxBtcMove = move;
+  }
+
+  if (upBook.bestAsk > 0 && upBook.bestAsk < tracker.minUpAsk) {
+    tracker.minUpAsk = upBook.bestAsk;
+  }
+  if (downBook.bestAsk > 0 && downBook.bestAsk < tracker.minDownAsk) {
+    tracker.minDownAsk = downBook.bestAsk;
+  }
+
+  const elapsedMin = Math.floor((nowSec - tracker.bucketStartSec) / 60);
+  const btcDiff = btcNow && tracker.btcOpen ? btcNow - tracker.btcOpen : 0;
+
+  // תיעוד הרגע הראשון שבו צד כלשהו נכנס לטווח הקצה הזול ($0.12-$0.18)
+  if (!tracker.firstSignal) {
+    let sigSide = null;
+    let sigAsk = 0;
+    let sigBid = 0;
+    if (upBook.bestAsk >= MIN_CHEAP_PRICE && upBook.bestAsk <= MAX_CHEAP_PRICE) {
+      sigSide = "UP";
+      sigAsk = upBook.bestAsk;
+      sigBid = upBook.bestBid;
+    } else if (downBook.bestAsk >= MIN_CHEAP_PRICE && downBook.bestAsk <= MAX_CHEAP_PRICE) {
+      sigSide = "DOWN";
+      sigAsk = downBook.bestAsk;
+      sigBid = downBook.bestBid;
+    }
+
+    if (sigSide) {
+      tracker.firstSignal = {
+        elapsedMin,
+        side: sigSide,
+        ask: sigAsk,
+        btcDiff,
+      };
+      tracker.postSignalPeakBid = sigBid;
+      tracker.postSignalLowBid = sigBid;
+    }
+  } else {
+    // מעקב מתמשך אחרי הצד הזול מהרגע שהופיע ועד סוף השעה!
+    const trackedBook = tracker.firstSignal.side === "UP" ? upBook : downBook;
+    if (trackedBook.bestBid > (tracker.postSignalPeakBid || 0)) {
+      tracker.postSignalPeakBid = trackedBook.bestBid;
+    }
+    if (trackedBook.bestBid > 0 && (tracker.postSignalLowBid === null || trackedBook.bestBid < tracker.postSignalLowBid)) {
+      tracker.postSignalLowBid = trackedBook.bestBid;
+    }
+  }
+}
+
+async function finalizePreviousHourTracker(tracker) {
+  if (!tracker) return;
+  const openPrice = tracker.btcOpen || (await getBucketOpenPrice(tracker.bucketStartSec));
+  const closePrice = await getLiveBtcPrice();
+  const winnerSide = closePrice !== null && openPrice !== null ? (closePrice >= openPrice ? "UP" : "DOWN") : "UNKNOWN";
+
+  let cheapSideWon = null;
+  if (tracker.firstSignal && winnerSide !== "UNKNOWN") {
+    cheapSideWon = tracker.firstSignal.side === winnerSide;
+  }
+
+  stats.hourlyResearch.push({
+    window: tracker.window,
+    btcOpen: openPrice,
+    btcClose: closePrice,
+    maxBtcMove: tracker.maxBtcMove,
+    winnerSide,
+    minUpAsk: tracker.minUpAsk,
+    minDownAsk: tracker.minDownAsk,
+    firstSignal: tracker.firstSignal,
+    postSignalPeakBid: tracker.postSignalPeakBid,
+    postSignalLowBid: tracker.postSignalLowBid,
+    actionStatus: tracker.actionStatus,
+    cheapSideWon,
+  });
+
+  if (stats.hourlyResearch.length > 48) {
+    stats.hourlyResearch.shift();
+  }
+}
+
 async function settleExpiredPosition(pos) {
   if (!pos.filled) {
     await cancelOrderSafe(pos.orderId);
     stats.virtualBalance += pos.cost;
     stats.missedFills++;
+    if (currentHourTracker && currentHourTracker.bucketStartSec === pos.bucketStartSec) {
+      currentHourTracker.actionStatus = "ENTERED_MISSED";
+    }
     addRecentSkip(`פספוס מילוי [${pos.window}]: התור ב-$${pos.limitPrice.toFixed(2)} לא התמלא`);
     return;
   }
@@ -409,136 +456,73 @@ async function settleExpiredPosition(pos) {
   const winLabel = isUpWinner ? "עלייה ⬆️" : "ירידה ⬇️";
   const sideLabel = pos.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
   const won = (pos.side === "UP" && isUpWinner) || (pos.side === "DOWN" && !isUpWinner);
+  const peakVal = pos.peakBid || pos.limitPrice;
+  const lowVal = pos.lowBid || pos.limitPrice;
+
+  saveRecordedTrade({
+    window: pos.window,
+    side: pos.side,
+    limitPrice: pos.limitPrice,
+    shares: pos.shares,
+    cost: pos.cost,
+    won,
+    exitedEarlyAt65: false,
+    actualNetProceeds65: 0,
+    peakBid: peakVal,
+    lowBid: lowVal,
+    bidSeries: pos.bidSeries && pos.bidSeries.length > 0 ? pos.bidSeries : [{ elapsedSec: 1800, bid: pos.limitPrice }],
+  });
 
   if (won) {
     const payout = pos.shares;
     const netProfit = payout - pos.cost;
     stats.virtualBalance += payout;
     stats.wins++;
-    addRecentTrade(`זכייה שעתי [${pos.window}]: +$${netProfit.toFixed(2)} | יתרה: $${stats.virtualBalance.toFixed(2)}`);
-    await sendTelegram(
-      `🚀 בינגו שעתי! היפוך קצה זול הצליח [${pos.window}]!\n` +
-        `• קנית ${sideLabel} ב-$${pos.limitPrice.toFixed(2)} (${pos.shares} מניות)\n` +
-        `• תוצאת שעה: ${winLabel} (סגירה $${closePrice?.toFixed(2) || "?"} מול פתיחה $${openPrice?.toFixed(2) || "?"})\n` +
-        `• עלות: $${pos.cost.toFixed(2)} | פדיון: $${payout.toFixed(2)}\n` +
-        `• רווח נקי: +$${netProfit.toFixed(2)} | יתרה: $${stats.virtualBalance.toFixed(2)}`
+    addRecentTrade(`זכייה שעתי [${pos.window}]: +$${netProfit.toFixed(2)} \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}`); await sendTelegram( `🚀 בינגו שעתי! היפוך קצה זול הצליח [${pos.window}]!\n` +
+        `• קנית ${sideLabel} ב-$${pos.limitPrice.toFixed(2)} (${pos.shares} מניות)\n` + `• תוצאת שעה: ${winLabel} (סגירה $${closePrice?.toFixed(2) \vert{}\vert{} "?"} מול פתיחה $${openPrice?.toFixed(2) || "?"})\n` +
+        `• עלות: $${pos.cost.toFixed(2)} \vert{} פדיון: $${payout.toFixed(2)}\n` +
+        `• רווח נקי: +$${netProfit.toFixed(2)} \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}`
     );
   } else {
     stats.losses++;
-    addRecentTrade(`הפסד שעתי [${pos.window}]: -$${pos.cost.toFixed(2)} | יתרה: $${stats.virtualBalance.toFixed(2)}`);
-    await sendTelegram(
-      `❌ הפסד מבוקר שעתי [${pos.window}]:\n` +
-        `• החזקת ${sideLabel} ב-$${pos.limitPrice.toFixed(2)} — השוק נשאר ב-${winLabel}\n` +
-        `• הפסד נקי: -$${pos.cost.toFixed(2)} | יתרה: $${stats.virtualBalance.toFixed(2)}`
-    );
-  }
-}
-
-async function runBotLoop() {
-  if (isPaused || isScanning) return;
-  isScanning = true;
-
-  try {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const currentBucketStart = Math.floor(nowSec / BUCKET_SECONDS) * BUCKET_SECONDS;
-    const bucketEndSec = currentBucketStart + BUCKET_SECONDS;
-    const secondsLeft = bucketEndSec - nowSec;
-
-    // 1. סגירת פוזיציה משעה שהסתיימה
-    if (activePosition && nowSec >= activePosition.bucketEndSec) {
-      const finishedPos = activePosition;
-      activePosition = null;
-      await settleExpiredPosition(finishedPos);
-    }
-
-    // 2. ניהול פקודה או פוזיציה פתוחה בתוך השעה הנוכחית
-    if (activePosition && activePosition.bucketStartSec === currentBucketStart) {
-      const book = await getFullOrderBook(activePosition.tokenId);
-      if (!book) return;
-
-      if (!activePosition.filled) {
-        const priceCrossedBelow = book.bestAsk < activePosition.limitPrice;
-        const touchedAtPrice =
-          book.bestAsk === activePosition.limitPrice && book.bestAskSize >= activePosition.shares;
-
-        if (touchedAtPrice) {
-          activePosition.touchTicks = (activePosition.touchTicks || 0) + 1;
-        } else {
-          activePosition.touchTicks = 0;
-        }
-
-        if (priceCrossedBelow || activePosition.touchTicks >= 2) {
-          activePosition.filled = true;
-          activePosition.orderId = null;
-          const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
-          const potentialProfit = activePosition.shares - activePosition.cost;
-          const minsLeft = Math.floor(secondsLeft / 60);
-          await sendTelegram(
-            `🎯 פקודת קצה זול (1h) התמלאה [${activePosition.window}]!\n` +
+    const peakNote =
+      peakVal >= 0.25
+        ? `\n• שיא באמצע השעה: הגיע ל-$${peakVal.toFixed(2)} (שפל $${lowVal.toFixed(2)}) לפני שנסגר`
+        : `\n• טווח מחיר בשעה: שיא $${peakVal.toFixed(2)} \vert{} שפל $${lowVal.toFixed(2)}`;
+    addRecentTrade(`הפסד שעתי [${pos.window}]: -$${pos.cost.toFixed(2)} (שיא $${peakVal.toFixed(2)}) \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}`); await sendTelegram( `❌ הפסד מבוקר שעתי [${pos.window}]:\n` +
+        `• החזקת ${sideLabel} ב-$${pos.limitPrice.toFixed(2)} — השוק נשאר ב-${winLabel}${peakNote}\n` + `• הפסד נקי: -$${pos.cost.toFixed(2)} \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}` ); } }  async function runBotLoop() { if (isPaused \vert{}\vert{} isScanning) return; isScanning = true;  try { const nowSec = Math.floor(Date.now() / 1000); const currentBucketStart = Math.floor(nowSec / BUCKET_SECONDS) * BUCKET_SECONDS; const bucketEndSec = currentBucketStart + BUCKET_SECONDS; const secondsLeft = bucketEndSec - nowSec; const elapsedSec = nowSec - currentBucketStart;  // 0. סגירת מעקב המחקר של השעה הקודמת אם התחלפה שעה if (currentHourTracker && currentHourTracker.bucketStartSec !== currentBucketStart) { const finishedTracker = currentHourTracker; currentHourTracker = null; await finalizePreviousHourTracker(finishedTracker); } const tracker = ensureHourTracker(currentBucketStart);  // 1. סגירת פוזיציה משעה שהסתיימה if (activePosition && nowSec >= activePosition.bucketEndSec) { const finishedPos = activePosition; activePosition = null; await settleExpiredPosition(finishedPos); }  const btcNow = await getLiveBtcPrice(); const btcOpen = await getBucketOpenPrice(currentBucketStart); if (btcOpen && !tracker.btcOpen) tracker.btcOpen = btcOpen;  // 2. ניהול פקודה או פוזיציה פתוחה בתוך השעה הנוכחית if (activePosition && activePosition.bucketStartSec === currentBucketStart) { const book = await getFullOrderBook(activePosition.tokenId); if (!book) return;  if (!activePosition.filled) { const priceCrossedBelow = book.bestAsk < activePosition.limitPrice; const touchedAtPrice = book.bestAsk === activePosition.limitPrice && book.bestAskSize >= activePosition.shares;  if (touchedAtPrice) { activePosition.touchTicks = (activePosition.touchTicks \vert{}\vert{} 0) + 1; } else { activePosition.touchTicks = 0; }  if (priceCrossedBelow \vert{}\vert{} activePosition.touchTicks >= 2) { activePosition.filled = true; activePosition.orderId = null; activePosition.peakBid = Math.max(book.bestBid, activePosition.limitPrice); activePosition.lowBid = Math.min(book.bestBid > 0 ? book.bestBid : activePosition.limitPrice, activePosition.limitPrice); activePosition.bidSeries = [{ elapsedSec, bid: Number(book.bestBid.toFixed(3)) }]; tracker.actionStatus = "ENTERED_FILLED";  const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️"; const potentialProfit = activePosition.shares - activePosition.cost; const minsLeft = Math.floor(secondsLeft / 60); await sendTelegram( `🎯 פקודת קצה זול (1h) התמלאה [${activePosition.window}]!\n` +
               `• צד שנרכש: ${sideLabel} ב-$${activePosition.limitPrice.toFixed(2)} (${activePosition.shares} מניות)\n` +
-              `• אימות ספר: ${priceCrossedBelow ? "חציית מחיר מלאה" : "אישור נזילות כפול"}\n` +
-              `• סיכון: $${activePosition.cost.toFixed(2)} | רווח פוטנציאלי בהיפוך: +$${potentialProfit.toFixed(2)}\n` +
-              `• נותרו ${minsLeft} דקות לסיום השעה.`
+              `• אימות ספר: ${priceCrossedBelow ? "חציית מחיר מלאה" : "אישור נזילות כפול"}\n` + `• סיכון: $${activePosition.cost.toFixed(2)} \vert{} רווח פוטנציאלי בהיפוך: +$${potentialProfit.toFixed(2)}\n` + `• נותרו ${minsLeft} דקות לסיום השעה.`
           );
         } else if (secondsLeft <= 300) {
-          // מבטלים פקודה שלא התמלאה 5 דקות לסיום השעה
           await cancelOrderSafe(activePosition.orderId);
           stats.virtualBalance += activePosition.cost;
           stats.missedFills++;
-          addRecentSkip(`בוטל [${activePosition.window}]: פקודה ב-$${activePosition.limitPrice.toFixed(2)} לא עברה תור בזמן`);
-          activePosition = null;
-        }
-        return;
-      }
-
-      // מימוש רווח מוקדם (Take-Profit) עם חישוב Slippage אמיתי בספר
-      if (activePosition.filled && TAKE_PROFIT_BID > 0 && book.bestBid >= TAKE_PROFIT_BID) {
-        await sellMarketExit(activePosition.tokenId, activePosition.shares, book.bestBid * 0.95);
-        const postLatencyBook = DRY_RUN ? (await getFullOrderBook(activePosition.tokenId)) || book : book;
-        const { netProceeds, effectivePrice } = simulateMarketSellSweep(
-          postLatencyBook.bids,
-          activePosition.shares
-        );
-
-        const netProfit = netProceeds - activePosition.cost;
-        stats.virtualBalance += netProceeds;
-        if (netProfit >= 0) stats.wins++;
-        else stats.losses++;
-
-        const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
-        addRecentTrade(
-          `מימוש מוקדם שעתי [${activePosition.window}]: ${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(2)} (ממוצע $${effectivePrice.toFixed(2)}) | יתרה: $${stats.virtualBalance.toFixed(2)}`
-        );
-        await sendTelegram(
-          `💰 מימוש רווח מוקדם שעתי (אחרי Slippage ועמלות) [${activePosition.window}]!\n` +
-            `• ${sideLabel} נמכר במחיר ממוצע אמיתי בספר: $${effectivePrice.toFixed(2)} (נקנה ב-$${activePosition.limitPrice.toFixed(2)})\n` +
-            `• רווח נקי אמיתי: ${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(2)} | יתרה: $${stats.virtualBalance.toFixed(2)}`
+          tracker.actionStatus = "ENTERED_MISSED";
+          addRecentSkip(`בוטל [${activePosition.window}]: פקודה ב-$${activePosition.limitPrice.toFixed(2)} לא עברה תור בזמן`); activePosition = null; } return; }  // הקלטת מסלול המחיר האמיתי בכל רגע נתון if (!activePosition.bidSeries) activePosition.bidSeries = []; if (activePosition.bidSeries.length < 1300) { activePosition.bidSeries.push({ elapsedSec, bid: Number(book.bestBid.toFixed(3)) }); } if (book.bestBid > (activePosition.peakBid \vert{}\vert{} 0)) { activePosition.peakBid = book.bestBid; } if (book.bestBid > 0 && book.bestBid < (activePosition.lowBid \vert{}\vert{} 1)) { activePosition.lowBid = book.bestBid; } if (book.bestBid > (tracker.postSignalPeakBid \vert{}\vert{} 0)) { tracker.postSignalPeakBid = book.bestBid; }  // מימוש רווח מוקדם (Take-Profit) עם חישוב Slippage אמיתי בספר if (activePosition.filled && TAKE_PROFIT_BID > 0 && book.bestBid >= TAKE_PROFIT_BID) { await sellMarketExit(activePosition.tokenId, activePosition.shares, book.bestBid * 0.95); const postLatencyBook = DRY_RUN ? (await getFullOrderBook(activePosition.tokenId)) \vert{}\vert{} book : book; const { netProceeds, effectivePrice } = simulateMarketSellSweep( postLatencyBook.bids, activePosition.shares );  const netProfit = netProceeds - activePosition.cost; stats.virtualBalance += netProceeds; if (netProfit >= 0) stats.wins++; else stats.losses++;  saveRecordedTrade({ window: activePosition.window, side: activePosition.side, limitPrice: activePosition.limitPrice, shares: activePosition.shares, cost: activePosition.cost, won: true, exitedEarlyAt65: true, actualNetProceeds65: netProceeds, peakBid: Math.max(activePosition.peakBid \vert{}\vert{} 0, book.bestBid), lowBid: activePosition.lowBid \vert{}\vert{} activePosition.limitPrice, bidSeries: activePosition.bidSeries, });  const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️"; addRecentTrade( `מימוש מוקדם שעתי [${activePosition.window}]: ${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(2)} (ממוצע $${effectivePrice.toFixed(2)}) \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}` ); await sendTelegram( `💰 מימוש רווח מוקדם שעתי (אחרי Slippage ועמלות) [${activePosition.window}]!\n` +
+            `• ${sideLabel} נמכר במחיר ממוצע אמיתי בספר: $${effectivePrice.toFixed(2)} (נקנה ב-$${activePosition.limitPrice.toFixed(2)})\n` + `• רווח נקי אמיתי: ${netProfit >= 0 ? "+" : ""}$${netProfit.toFixed(2)} \vert{} יתרה: $${stats.virtualBalance.toFixed(2)}`
         );
         activePosition = null;
       }
       return;
     }
 
-    // 3. סריקת הזדמנות לקניית קצה זול בשעה הנוכחית
-    if (!activePosition && secondsLeft >= ENTRY_MIN_SECONDS && secondsLeft <= ENTRY_MAX_SECONDS) {
-      const btcNow = await getLiveBtcPrice();
-      const btcOpen = await getBucketOpenPrice(currentBucketStart);
-      if (!btcNow || !btcOpen) return;
+    // 3. סריקת שוק לצורך מסחר ולצורך מחקר השעה המלאה
+    const inEntryWindow = secondsLeft >= ENTRY_MIN_SECONDS && secondsLeft <= ENTRY_MAX_SECONDS;
+    const shouldPollForResearch = Date.now() - lastResearchPollMs >= 15000;
 
-      const btcDiff = Math.abs(btcNow - btcOpen);
-      if (btcDiff > MAX_BTC_DISTANCE) {
-        addRecentSkip(
-          `דילוג [${getHourWindowLabel(currentBucketStart)}]: תנועת BTC חדה מדי ($${btcDiff.toFixed(0)} > $${MAX_BTC_DISTANCE})`
-        );
-        return;
-      }
-
+    if (!activePosition && (inEntryWindow || shouldPollForResearch)) {
+      lastResearchPollMs = Date.now();
       const market = await fetchActiveHourlyMarket(currentBucketStart);
       if (!market) return;
 
       const upBook = await getFullOrderBook(market.upToken);
       const downBook = await getFullOrderBook(market.downToken);
       if (!upBook || !downBook) return;
+
+      updateHourTrackerBooks(tracker, nowSec, btcNow, btcOpen, upBook, downBook);
+
+      if (!btcNow || !btcOpen) return;
 
       let candidate = null;
       if (upBook.bestAsk >= MIN_CHEAP_PRICE && upBook.bestAsk <= MAX_CHEAP_PRICE) {
@@ -549,40 +533,23 @@ async function runBotLoop() {
 
       if (!candidate) return;
 
-      const limitPrice = Number(Math.max(MIN_CHEAP_PRICE, candidate.ask - 0.01).toFixed(2));
-      const betAmount = Math.min(FIXED_BET_USDC, stats.virtualBalance);
-      const shares = Number((betAmount / limitPrice).toFixed(2));
-      const totalCost = Number((shares * limitPrice).toFixed(2));
+      if (!inEntryWindow) {
+        if (tracker.actionStatus === "NO_SIGNAL") {
+          tracker.actionStatus = "OUTSIDE_WINDOW";
+        }
+        return;
+      }
 
-      if (shares < 2 || stats.virtualBalance < totalCost) return;
-
-      const order = await placeLimitBuy(candidate.tokenId, limitPrice, shares);
-      if (!order) return;
-
-      stats.virtualBalance -= totalCost;
-      const windowLabel = getHourWindowLabel(currentBucketStart);
-      const sideLabel = candidate.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
-      const potentialProfit = Number((shares - totalCost).toFixed(2));
-
-      activePosition = {
-        bucketStartSec: currentBucketStart,
-        bucketEndSec,
-        window: windowLabel,
-        side: candidate.side,
-        tokenId: candidate.tokenId,
-        limitPrice,
-        shares,
-        cost: totalCost,
-        orderId: order.orderID,
-        filled: false,
-        touchTicks: 0,
-      };
-
-      await sendTelegram(
-        `🎣 הוצבה פקודת Limit שעתי (1h) [${windowLabel}]:\n` +
+      const btcDiff = Math.abs(btcNow - btcOpen);
+      if (btcDiff > MAX_BTC_DISTANCE) {
+        if (tracker.actionStatus === "NO_SIGNAL" || tracker.actionStatus === "OUTSIDE_WINDOW") {
+          tracker.actionStatus = "SKIPPED_BTC";
+        }
+        addRecentSkip(
+          `דילוג [${getHourWindowLabel(currentBucketStart)}]: תנועת BTC חדה מדי ($${btcDiff.toFixed(0)} >$${MAX_BTC_DISTANCE})` ); return; }  const limitPrice = Number(Math.max(MIN_CHEAP_PRICE, candidate.ask - 0.01).toFixed(2)); const betAmount = Math.min(FIXED_BET_USDC, stats.virtualBalance); const shares = Number((betAmount / limitPrice).toFixed(2)); const totalCost = Number((shares * limitPrice).toFixed(2));  if (shares < 2 \vert{}\vert{} stats.virtualBalance < totalCost) return;  const order = await placeLimitBuy(candidate.tokenId, limitPrice, shares); if (!order) return;  stats.virtualBalance -= totalCost; const windowLabel = getHourWindowLabel(currentBucketStart); const sideLabel = candidate.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️"; const potentialProfit = Number((shares - totalCost).toFixed(2));  activePosition = { bucketStartSec: currentBucketStart, bucketEndSec, window: windowLabel, side: candidate.side, tokenId: candidate.tokenId, limitPrice, shares, cost: totalCost, orderId: order.orderID, filled: false, touchTicks: 0, peakBid: limitPrice, lowBid: limitPrice, bidSeries: [], };  await sendTelegram( `🎣 הוצבה פקודת Limit שעתי (1h) [${windowLabel}]:\n` +
           `• צד מבוקש: ${sideLabel} ב-$${limitPrice.toFixed(2)} (${shares} מניות)\n` +
           `• פער BTC מפתיחת השעה: $${(btcNow - btcOpen).toFixed(2)} (מתוך מקסימום ±$${MAX_BTC_DISTANCE})\n` +
-          `• עלות נעולה: $${totalCost.toFixed(2)} | רווח צפוי בהיפוך: +$${potentialProfit.toFixed(2)}`
+          `• עלות נעולה: $${totalCost.toFixed(2)} \vert{} רווח צפוי בהיפוך: +$${potentialProfit.toFixed(2)}`
       );
     }
   } catch (e) {
@@ -592,21 +559,205 @@ async function runBotLoop() {
   }
 }
 
+// === חישוב השוואת אסטרטגיות יציאה מתוך העסקאות שבוצעו ===
+function evalFixedTarget(trades, tpBid) {
+  let pnl = 0;
+  let positiveCount = 0;
+  for (const t of trades) {
+    if (tpBid === 0.65) {
+      if (t.exitedEarlyAt65) {
+        pnl += t.actualNetProceeds65 - t.cost;
+        positiveCount++;
+      } else {
+        pnl += t.won ? t.shares - t.cost : -t.cost;
+        if (t.won) positiveCount++;
+      }
+      continue;
+    }
+
+    if (tpBid && t.peakBid >= tpBid) {
+      const netSellPrice = Math.max(0.01, tpBid - 0.01) * (1 - TAKER_FEE_RATE);
+      const tradePnl = t.shares * netSellPrice - t.cost;
+      pnl += tradePnl;
+      if (tradePnl > 0) positiveCount++;
+    } else if (t.exitedEarlyAt65) {
+      pnl += t.actualNetProceeds65 - t.cost;
+      positiveCount++;
+    } else {
+      pnl += t.won ? t.shares - t.cost : -t.cost;
+      if (t.won) positiveCount++;
+    }
+  }
+  const winPct = ((positiveCount / trades.length) * 100).toFixed(1);
+  return { pnl, winPct };
+}
+
+function evalTrailingTarget(trades, armBid, trailDrop) {
+  let pnl = 0;
+  let positiveCount = 0;
+  for (const t of trades) {
+    let runningPeak = t.limitPrice;
+    let exitedEarly = false;
+
+    for (const pt of t.bidSeries) {
+      const p = pt.bid;
+      if (p > runningPeak) runningPeak = p;
+      if (runningPeak >= armBid && p <= Number((runningPeak - trailDrop).toFixed(3))) {
+        const netSellPrice = Math.max(0.01, p - 0.01) * (1 - TAKER_FEE_RATE);
+        const tradePnl = t.shares * netSellPrice - t.cost;
+        pnl += tradePnl;
+        if (tradePnl > 0) positiveCount++;
+        exitedEarly = true;
+        break;
+      }
+    }
+
+    if (!exitedEarly) {
+      if (t.exitedEarlyAt65) {
+        pnl += t.actualNetProceeds65 - t.cost;
+        positiveCount++;
+      } else {
+        pnl += t.won ? t.shares - t.cost : -t.cost;
+        if (t.won) positiveCount++;
+      }
+    }
+  }
+  const winPct = ((positiveCount / trades.length) * 100).toFixed(1);
+  return { pnl, winPct };
+}
+
+function evalLateHourDynamicTP(trades) {
+  // עד דקה 50 מוכר ב-$0.65; ב-10 הדקות האחרונות של השעה מעלה יעד ל-$0.80
+  let pnl = 0;
+  let positiveCount = 0;
+  for (const t of trades) {
+    let exitedEarly = false;
+    for (const pt of t.bidSeries) {
+      const target = pt.elapsedSec >= 3000 ? 0.80 : 0.65;
+      if (pt.bid >= target) {
+        const netSellPrice = Math.max(0.01, pt.bid - 0.01) * (1 - TAKER_FEE_RATE);
+        const tradePnl = t.shares * netSellPrice - t.cost;
+        pnl += tradePnl;
+        if (tradePnl > 0) positiveCount++;
+        exitedEarly = true;
+        break;
+      }
+    }
+    if (!exitedEarly) {
+      pnl += t.won ? t.shares - t.cost : -t.cost;
+      if (t.won) positiveCount++;
+    }
+  }
+  const winPct = ((positiveCount / trades.length) * 100).toFixed(1);
+  return { pnl, winPct };
+}
+
+async function sendInternalHistoryReport() {
+  const trades = stats.recordedTrades;
+  if (trades.length === 0) {
+    await sendTelegram(
+      "📊 מקליט המסלול הפנימי (1h) פעיל ומוכן!\n" +
+        "• כרגע עדיין לא הושלמו עסקאות מאז העדכון האחרון.\n" +
+        "• במקביל, הבוט כבר מתעד את השעה הנוכחית — שלח 'מחקר שעות' כדי לראות את הנתונים שנאספו על השעות העגולות."
+    );
+    return;
+  }
+
+  const totalOrders = trades.length + stats.missedFills;
+  const fillRate = ((trades.length / totalOrders) * 100).toFixed(1);
+  const winsCount = trades.filter((t) => t.won).length;
+  const losers = trades.filter((t) => !t.won);
+  const lLen = Math.max(1, losers.length);
+
+  const p25 = losers.filter((t) => t.peakBid >= 0.25).length;
+  const p30 = losers.filter((t) => t.peakBid >= 0.30).length;
+  const p34 = losers.filter((t) => t.peakBid >= 0.34).length;
+  const p40 = losers.filter((t) => t.peakBid >= 0.40).length;
+
+  const stratCurrent = evalFixedTarget(trades, 0.65);
+  const stratTp28 = evalFixedTarget(trades, 0.28);
+  const stratTp32 = evalFixedTarget(trades, 0.32);
+  const stratTp36 = evalFixedTarget(trades, 0.36);
+  const stratTrail30 = evalTrailingTarget(trades, 0.30, 0.05);
+  const stratTrail34 = evalTrailingTarget(trades, 0.34, 0.06);
+  const stratDynamic80 = evalLateHourDynamicTP(trades);
+
+  const fmtPnl = (val) => `${val >= 0 ? "+" : ""}$${val.toFixed(2)}`;  const recentSample = trades .slice(-5) .reverse() .map((t) => { const sideHeb = t.side === "UP" ? "עלייה" : "ירידה"; const endHeb = t.won ? "ניצחון ✅" : "הפסד ❌"; return `  ◦ [${t.window}] ${sideHeb} ב-$${t.limitPrice.toFixed(2)} | שפל: $${(t.lowBid \vert{}\vert{} t.limitPrice).toFixed(2)} \vert{} שיא: $${t.peakBid.toFixed(2)} | ${endHeb}`; }) .join("\n");  const report = `📊 דוח מסלול מחירים שעתי (${trades.length} עסקאות מתועדות):\n\n` +
+    `1️⃣ סיכום ביצועים עד כה:\n` +
+    `• פקודות: ${totalOrders} הוצבו \vert{} ${trades.length} התמלאו (${fillRate}\%) \vert{}${stats.missedFills} פספוסי תור\n` +
+    `• תוצאות בפועל: ${winsCount} ניצחונות (${((winsCount / trades.length) * 100).toFixed(1)}%) מול ${losers.length} הפסדים\n\n` + `2️⃣ לאיזה שיא הגיעו ההפסדים באמצע השעה? (מתוך ${losers.length} הפסדים):\n` +
+    `• קפצו לפחות ל-$0.25 בדרך: ${p25} (${((p25 / lLen) * 100).toFixed(1)}%)\n` +
+    `• קפצו לפחות ל-$0.30 בדרך: ${p30} (${((p30 / lLen) * 100).toFixed(1)}%)\n` +
+    `• קפצו לפחות ל-$0.34 בדרך: ${p34} (${((p34 / lLen) * 100).toFixed(1)}%)\n` +
+    `• קפצו לפחות ל-$0.40 בדרך: ${p40} (${((p40 / lLen) * 100).toFixed(1)}%)\n\n` +
+    `3️⃣ השוואת רווח/הפסד נקי על אותן עסקאות (אחרי עמלות והחלקה):\n` +
+    `• נוכחי (יעד $0.65): ${fmtPnl(stratCurrent.pnl)} (${stratCurrent.winPct}% רווחיות)\n` +
+    `• יעד קבוע $0.28: ${fmtPnl(stratTp28.pnl)} (${stratTp28.winPct}% רווחיות)\n` +
+    `• יעד קבוע $0.32: ${fmtPnl(stratTp32.pnl)} (${stratTp32.winPct}% רווחיות)\n` +
+    `• יעד קבוע $0.36: ${fmtPnl(stratTp36.pnl)} (${stratTp36.winPct}% רווחיות)\n` +
+    `• נגרר ($0.30 / ירידה $0.05): ${fmtPnl(stratTrail30.pnl)} (${stratTrail30.winPct}% רווחיות)\n` +
+    `• נגרר ($0.34 / ירידה $0.06): ${fmtPnl(stratTrail34.pnl)} (${stratTrail34.winPct}% רווחיות)\n` +
+    `• דינמי ($0.65 עד דקה 50 ואז $0.80):${fmtPnl(stratDynamic80.pnl)} (${stratDynamic80.winPct}\% רווחיות)\n\n` + `4️⃣ מסלול 5 העסקאות האחרונות:\n${recentSample}`;
+
+  await sendTelegram(report);
+}
+
+async function sendHourlyResearchReport() {
+  const closedHours = stats.hourlyResearch;
+  const activeHour = currentHourTracker;
+
+  if (closedHours.length === 0 && !activeHour) {
+    await sendTelegram("🔬 מחקר השעות העגולות עדיין אוסף נתונים ראשוניים.");
+    return;
+  }
+
+  let liveBlock = "";
+  if (activeHour) {
+    const sigStr = activeHour.firstSignal
+      ? `צד ${activeHour.firstSignal.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️"} ב-$${activeHour.firstSignal.ask.toFixed(2)} (דקה ${activeHour.firstSignal.elapsedMin}, פער BTC $${activeHour.firstSignal.btcDiff.toFixed(0)}) \vert{} שיא מאז: $${(activeHour.postSignalPeakBid || 0).toFixed(2)}`
+      : `עדיין לא ירד לטווח $0.12–$0.18 (שפל שנראה: עלייה $${activeHour.minUpAsk.toFixed(2)} / ירידה $${activeHour.minDownAsk.toFixed(2)})`; liveBlock = `⏱️ השעה הפעילה כרגע [${activeHour.window}]:\n` +
+      `• פתיחת BTC: $${activeHour.btcOpen ? activeHour.btcOpen.toFixed(2) : "?"} \vert{} תנועה מקס': $${activeHour.maxBtcMove.toFixed(0)}\n` +
+      `• קצה זול: ${sigStr}\n\n`; }  if (closedHours.length === 0) { await sendTelegram( `🔬 מחקר שעות עגולות (BTC 1h):\n\n${liveBlock}` +
+        `• עדיין לא הסתיימה שעה עגולה מלאה מאז הפעלת המחקר. בסיום כל שעה יתווסף לכאן ניתוח מלא של כל 60 הדקות שלה.`
+    );
+    return;
+  }
+
+  const withSignal = closedHours.filter((h) => h.firstSignal !== null);
+  const reversedAndWon = withSignal.filter((h) => h.cheapSideWon === true).length;
+  const reached32 = withSignal.filter((h) => (h.postSignalPeakBid || 0) >= 0.32).length;
+  const reached65 = withSignal.filter((h) => (h.postSignalPeakBid || 0) >= 0.65).length;
+
+  const statusMap = {
+    ENTERED_FILLED: "נכנס והתמלא ✅",
+    ENTERED_MISSED: "פספוס תור ⏳",
+    SKIPPED_BTC: "דולג (BTC חד מדי) ⛔",
+    OUTSIDE_WINDOW: "מחוץ לחלון הזמן 🕒",
+    NO_SIGNAL: "לא הגיע למחיר זול ➖",
+  };
+
+  const lines = closedHours
+    .slice(-10)
+    .reverse()
+    .map((h) => {
+      const btcDiffEnd = h.btcClose && h.btcOpen ? (h.btcClose - h.btcOpen).toFixed(0) : "?";
+      const winHeb = h.winnerSide === "UP" ? "עלייה ⬆️" : h.winnerSide === "DOWN" ? "ירידה ⬇️" : "?";
+      if (!h.firstSignal) {
+        return (
+          `• [${h.window}] תוצאה: ${winHeb} (${btcDiffEnd}$) | לא הופיע קצה זול (שפל: ⬆️$${h.minUpAsk.toFixed(2)} / ⬇️$${h.minDownAsk.toFixed(2)})` ); } const sHeb = h.firstSignal.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️"; const endOutcome = h.cheapSideWon ? "התהפך וניצח 🚀" : "נשאר בהפסד ❌"; return ( `• [${h.window}] קצה זול: ${sHeb} ב-$${h.firstSignal.ask.toFixed(2)} (דקה ${h.firstSignal.elapsedMin}, פער BTC $${h.firstSignal.btcDiff.toFixed(0)})\n` +
+        `  ◦ סטטוס: ${statusMap[h.actionStatus] \vert{}\vert{} h.actionStatus} \vert{} שיא בהמשך השעה: $${(h.postSignalPeakBid || 0).toFixed(2)} | סיום: ${endOutcome}` ); }) .join("\n");  const summaryBlock = `📈 סיכום ${closedHours.length} שעות עגולות שהסתיימו:\n` +
+    `• שעות שבהן הופיע קצה זול ($0.12–$0.18): ${withSignal.length} מתוך ${closedHours.length}\n` +
+    `• מתוכן קפצו לפחות ל-$0.32 בהמשך השעה: ${reached32} (${withSignal.length ? ((reached32 / withSignal.length) * 100).toFixed(1) : "0.0"}%)\n` +
+    `• מתוכן הגיעו ל-$0.65+ בהמשך השעה: ${reached65} (${withSignal.length ? ((reached65 / withSignal.length) * 100).toFixed(1) : "0.0"}\%)\n` + `• מתוכן התהפכו וניצחו בסוף השעה: ${reversedAndWon} (${withSignal.length ? ((reversedAndWon / withSignal.length) * 100).toFixed(1) : "0.0"}\%)\n\n`;  await sendTelegram(`🔬 מחקר מקיף על השעות העגולות (BTC 1h):\n\n${liveBlock}${summaryBlock}📋 פירוט שעה-אחר-שעה:\n${lines}`);
+}
+
 async function buildDirectStatus() {
   const btcNow = await getLiveBtcPrice();
   const nowSec = Math.floor(Date.now() / 1000);
   const currentBucketStart = Math.floor(nowSec / BUCKET_SECONDS) * BUCKET_SECONDS;
   const btcOpen = await getBucketOpenPrice(currentBucketStart);
   const diff = btcNow && btcOpen ? btcNow - btcOpen : null;
-  const diffStr = diff !== null ? `${diff >= 0 ? "+" : ""}$${diff.toFixed(2)}` : "לא זמין";
-
-  const modeStr = DRY_RUN ? "סימולציה מחמירה (Latency + Slippage + Queue)" : "מסחר אמיתי (LIVE)";
-  const stateStr = isPaused ? "מושהה ⏸️" : "פעיל 🟢";
-  const totalTrades = stats.wins + stats.losses;
-  const winRate = totalTrades > 0 ? ((stats.wins / totalTrades) * 100).toFixed(1) : "0.0";
-  const minsLeftHour = Math.floor((currentBucketStart + BUCKET_SECONDS - nowSec) / 60);
-
-  let activeStr = `• אין פקודה פתוחה כרגע (נותרו ${minsLeftHour} דק' לשעה | טווח $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)}).`;
+  const diffStr = diff !== null ? `${diff >= 0 ? "+" : ""}$${diff.toFixed(2)}` : "לא זמין";  const modeStr = DRY_RUN ? "סימולציה מחמירה + מחקר שעות" : "מסחר אמיתי (LIVE)"; const stateStr = isPaused ? "מושהה ⏸️" : "פעיל 🟢"; const totalTrades = stats.wins + stats.losses; const totalOrders = totalTrades + stats.missedFills; const fillPct = totalOrders > 0 ? ((totalTrades / totalOrders) * 100).toFixed(1) : "0.0"; const winRate = totalTrades > 0 ? ((stats.wins / totalTrades) * 100).toFixed(1) : "0.0"; const minsLeftHour = Math.floor((currentBucketStart + BUCKET_SECONDS - nowSec) / 60);  const lockedCost = activePosition ? activePosition.cost : 0; const totalEquity = stats.virtualBalance + lockedCost; const netPnl = totalEquity - INITIAL_BALANCE; const netPnlPct = ((netPnl / INITIAL_BALANCE) * 100).toFixed(1);  let activeStr = `• אין פקודה פתוחה כרגע (נותרו ${minsLeftHour} דק' לשעה | טווח $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)}).`;
   if (activePosition) {
     const minsLeft = Math.max(0, Math.floor((activePosition.bucketEndSec - nowSec) / 60));
     const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
@@ -615,22 +766,18 @@ async function buildDirectStatus() {
     activeStr =
       `• פוזיציה פעילה [${activePosition.window}] (נותרו ${minsLeft} דק'):\n` +
       `  ◦ ${sideLabel} ב-$${activePosition.limitPrice.toFixed(2)} (${activePosition.shares} מניות) — ${statusLabel}\n` +
-      `  ◦ סיכון: $${activePosition.cost.toFixed(2)} | רווח פוטנציאלי: +$${potProfit}`;
+      `  ◦ סיכון: $${activePosition.cost.toFixed(2)} \vert{} רווח פוטנציאלי: +$${potProfit}`;
   }
 
   const skipsBlock =
-    stats.recentSkips.length > 0 ? `\n• סינונים/פספוסים אחרונים:\n${stats.recentSkips.join("\n")}` : "";
-  const tradesBlock =
-    stats.recentTrades.length > 0 ? `\n• היסטוריה אחרונה:\n${stats.recentTrades.join("\n")}` : "";
+    stats.recentSkips.length > 0 ? `\n• סינונים/פספוסים אחרונים:\n${stats.recentSkips.join("\n")}` : ""; const tradesBlock = stats.recentTrades.length > 0 ? `\n• היסטוריה אחרונה:\n${stats.recentTrades.join("\n")}` : "";
 
   return (
     `📊 מצב בוט קצוות זולים — שעתי (BTC 1h):\n` +
-    `• מצב: ${modeStr} | ${stateStr}\n` +
-    `• ביטקוין חי: $${btcNow ? btcNow.toFixed(2) : "?"} (פתיחת שעה: $${btcOpen ? btcOpen.toFixed(2) : "?"} | פער: ${diffStr})\n` +
-    `• אסטרטגיה: קניית קצה זול $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} (פער BTC מקס' ±$${MAX_BTC_DISTANCE})\n` +
-    `• גודל הימור קבוע: $${FIXED_BET_USDC.toFixed(2)} | יתרה זמינה: $${stats.virtualBalance.toFixed(2)}\n` +
-    `• מאזן: ${stats.wins} ניצחונות 🚀 | ${stats.losses} הפסדים (${winRate}% הצלחה) | ${stats.missedFills} פספוסי תור\n` +
-    `${activeStr}${skipsBlock}${tradesBlock}`
+    `• מצב: ${modeStr} \vert{}${stateStr}\n` +
+    `• ביטקוין חי: $${btcNow ? btcNow.toFixed(2) : "?"} (פתיחת שעה: $${btcOpen ? btcOpen.toFixed(2) : "?"} | פער: ${diffStr})\n` + `• אסטרטגיה: קצה זול $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} (פער BTC מקס' ±$${MAX_BTC_DISTANCE})\n` +
+    `• פקודות ומילוי: ${totalOrders} הוצבו \vert{} ${totalTrades} התמלאו (${fillPct}\%) \vert{}${stats.missedFills} פספוסי תור\n` +
+    `• מאזן עסקאות: ${stats.wins} ניצחונות 🚀 \vert{} ${stats.losses} הפסדים (${winRate}\% הצלחה)\n` + `• יתרה זמינה: $${stats.virtualBalance.toFixed(2)} | רווח/הפסד נקי: ${netPnl >= 0 ? "+" : ""}$${netPnl.toFixed(2)} (${netPnl >= 0 ? "+" : ""}${netPnlPct}\%)\n` + `• מחקר פנימי: ${stats.recordedTrades.length} עסקאות מתועדות | ${stats.hourlyResearch.length} שעות עגולות נחקרו\n` + `${activeStr}${skipsBlock}${tradesBlock}`
   );
 }
 
@@ -638,6 +785,16 @@ function isQuickStatusQuery(text) {
   const clean = text.trim().toLowerCase();
   const statusWords = ["מה המצב", "סטטוס", "דוח", "status"];
   return statusWords.some((w) => clean === w || clean === w + "?");
+}
+
+function isBacktestQuery(text) {
+  const clean = text.trim().toLowerCase();
+  return clean.includes("בדוק היסטוריה") || clean === "היסטוריה" || clean === "backtest";
+}
+
+function isResearchQuery(text) {
+  const clean = text.trim().toLowerCase();
+  return clean.includes("מחקר") || clean.includes("דוח שעות") || clean === "research";
 }
 
 async function askGemini(userQuestion) {
@@ -650,92 +807,7 @@ async function askGemini(userQuestion) {
 אתה העוזר האישי של בוט מסחר באסטרטגיית "קצוות זולים" במצב סימולציה מחמירה על שוקי BTC שעתיים (1h) ב-Polymarket.
 נתוני אמת נוכחיים:
 - מצב: ${DRY_RUN ? "סימולציה מחמירה" : "מסחר אמיתי"} (${isPaused ? "מושהה" : "פעיל"})
-- יתרת מזומן זמינה: $${stats.virtualBalance.toFixed(2)}
-- סכום נעול בעסקה כרגע: $${lockedCost} | פדיון צפוי בהיפוך: $${potentialPayout}
+- רף פער BTC מקסימלי: ±$${MAX_BTC_DISTANCE} - יתרת מזומן זמינה: $${stats.virtualBalance.toFixed(2)}
+- סכום נעול בעסקה כרגע: $${lockedCost} \vert{} פדיון צפוי בהיפוך: $${potentialPayout}
 - מאזן: ${stats.wins} ניצחונות, ${stats.losses} הפסדים, ${stats.missedFills} פספוסי תור בספר.
-ענה בעברית קצרה, ברורה ומדויקת לשאלת המשתמש: "${userQuestion}"
-`;
-
-  for (const model of GEMINI_MODELS) {
-    try {
-      const res = await axios.post(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`,
-        { contents: [{ parts: [{ text: context }] }] },
-        { timeout: 8000 }
-      );
-      const reply = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (reply) return reply.trim();
-    } catch (_) {}
-  }
-  return buildDirectStatus();
-}
-
-async function pollTelegram() {
-  if (!TG_TOKEN) return;
-  try {
-    const { data } = await axios.get(`https://api.telegram.org/bot${TG_TOKEN}/getUpdates`, {
-      params: { offset: lastUpdateId + 1, timeout: 1 },
-      timeout: 5000,
-    });
-
-    for (const upd of data?.result || []) {
-      lastUpdateId = upd.update_id;
-      const msg = upd.message;
-      if (!msg?.text) continue;
-
-      const isFirstConnect = !chatId;
-      chatId = msg.chat.id;
-
-      if (msg.text === "/start" || isFirstConnect) {
-        await sendTelegram(
-          "🎣 בוט Polymarket קצוות זולים — שעתי (BTC 1h) מחובר!\n" +
-            `• טווח קנייה: $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} | פער BTC מקס': ±$${MAX_BTC_DISTANCE}\n` +
-            `• סיכון קבוע: $${FIXED_BET_USDC.toFixed(2)} לעסקה (סימולציה מחמירה).\n` +
-            "• שלח 'מה המצב' לדוח מלא, 'עצור' להשהיה או 'המשך' להפעלה."
-        );
-        if (msg.text === "/start") continue;
-      }
-
-      const txt = msg.text.trim();
-
-      if (txt === "עצור" || txt.toLowerCase() === "pause") {
-        isPaused = true;
-        await sendTelegram("⏸️ הבוט השעתי הושהה. לא ייפתחו עסקאות חדשות עד שתשלח 'המשך'.");
-        continue;
-      }
-
-      if (txt === "המשך" || txt.toLowerCase() === "resume") {
-        isPaused = false;
-        await sendTelegram("▶️ הבוט השעתי חזר לסרוק קצוות זולים במצב מחמיר.");
-        continue;
-      }
-
-      if (isQuickStatusQuery(txt)) {
-        const report = await buildDirectStatus();
-        await sendTelegram(report);
-      } else {
-        const answer = await askGemini(txt);
-        await sendTelegram(answer);
-      }
-    }
-  } catch (e) {
-    if (!e.message.includes("timeout")) {
-      console.error("Telegram poll error:", e.message);
-    }
-  }
-}
-
-async function start() {
-  connectBinanceWS();
-  await initPolymarket();
-  await sendTelegram(
-    `🚀 בוט קצוות זולים — שעתי (BTC 1h) עלה במצב סימולציה מחמירה!\n` +
-      `• טווח יעד: $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} | פער BTC מקס': ±$${MAX_BTC_DISTANCE}\n` +
-      `• גודל הימור: $${FIXED_BET_USDC.toFixed(2)} | יתרת התחלה: $${stats.virtualBalance.toFixed(2)}`
-  );
-
-  setInterval(runBotLoop, 3000);
-  setInterval(pollTelegram, 2000);
-}
-
-start();
+- שעות עגולות שנחקרו: ${stats.hourlyResearch
