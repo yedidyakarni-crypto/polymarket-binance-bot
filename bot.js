@@ -72,6 +72,7 @@ let stats = {
 
 let activePosition = null;
 let currentHourTracker = null;
+let pendingPostExitTrackers = [];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -81,6 +82,19 @@ function formatTimeIL() {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function getDateTagIL() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Jerusalem",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const y = parts.find((p) => p.type === "year")?.value || "2026";
+  const m = parts.find((p) => p.type === "month")?.value || "01";
+  const d = parts.find((p) => p.type === "day")?.value || "01";
+  return `${y}-${m}-${d}`;
 }
 
 function getHourWindowLabel(bucketStartSec) {
@@ -155,6 +169,165 @@ async function sendTelegram(text) {
       console.error("Telegram send error:", e.message);
     }
   }
+}
+
+async function sendTelegramDocument(filename, contentStr, mimeType, caption = "") {
+  if (!TG_TOKEN || !chatId) return;
+  try {
+    const boundary = `----PolymarketExport${Date.now()}`;
+    const chunks = [];
+    const pushField = (name, value) => {
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+          "utf8"
+        )
+      );
+    };
+    pushField("chat_id", String(chatId));
+    if (caption) pushField("caption", caption);
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${filename}"\r\nContent-Type: ${mimeType}\r\n\r\n`,
+        "utf8"
+      )
+    );
+    chunks.push(Buffer.from(contentStr, "utf8"));
+    chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"));
+
+    const body = Buffer.concat(chunks);
+    await axios.post(`https://api.telegram.org/bot${TG_TOKEN}/sendDocument`, body, {
+      headers: {
+        "Content-Type": `multipart/form-data; boundary=${boundary}`,
+        "Content-Length": body.length,
+      },
+      timeout: 15000,
+    });
+  } catch (e) {
+    console.error("Telegram sendDocument error:", e.message);
+    await sendTelegram(`⚠️ שגיאה בשליחת הקובץ ${filename}: ${e.message}`);
+  }
+}
+
+function csvEscape(val) {
+  if (val === null || val === undefined) return "";
+  const s = String(val);
+  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function buildSummaryCsv(trades) {
+  const headers = [
+    "id",
+    "window",
+    "side",
+    "limitPrice",
+    "shares",
+    "cost",
+    "entryMin",
+    "btcDiffAtEntry",
+    "absBtcDiffAtEntry",
+    "filledMin",
+    "absBtcDiffAtFill",
+    "peakBid",
+    "postExitPeakBid",
+    "postExitLowBid",
+    "exitedEarlyAt65",
+    "exitElapsedSec",
+    "touched80After65",
+    "won",
+    "finalWonIfHeld",
+    "passiveComplete",
+    "netPnlActual",
+  ];
+
+  const rows = [headers.join(",")];
+  for (const t of trades) {
+    const row = [
+      t.id ?? "",
+      t.window ?? "",
+      t.side ?? "",
+      t.limitPrice ?? "",
+      t.shares ?? "",
+      t.cost ?? "",
+      t.entryMin ?? "",
+      t.btcDiffAtEntry ?? "",
+      t.absBtcDiffAtEntry ?? "",
+      t.filledMin ?? "",
+      t.absBtcDiffAtFill ?? "",
+      t.peakBid ?? "",
+      t.postExitPeakBid ?? "",
+      t.postExitLowBid ?? "",
+      t.exitedEarlyAt65 ?? false,
+      t.exitElapsedSec ?? "",
+      t.touched80After65 ?? false,
+      t.won ?? false,
+      t.finalWonIfHeld ?? "",
+      t.passiveComplete ?? true,
+      t.netPnlActual ?? "",
+    ];
+    rows.push(row.map(csvEscape).join(","));
+  }
+  return rows.join("\n");
+}
+
+async function sendExportFiles() {
+  const dateTag = getDateTagIL();
+  const trades = stats.recordedTrades;
+  if (trades.length === 0) {
+    await sendTelegram("📁 עדיין אין עסקאות מתועדות לייצוא. ברגע שייסגרו עסקאות, שלח שוב 'ייצוא'.");
+    return;
+  }
+
+  const totalTrades = stats.wins + stats.losses;
+  const winRate = totalTrades > 0 ? Number(((stats.wins / totalTrades) * 100).toFixed(1)) : 0;
+  const lockedCost = activePosition ? activePosition.cost : 0;
+  const netPnl = Number((stats.virtualBalance + lockedCost - INITIAL_BALANCE).toFixed(2));
+
+  const csvContent = buildSummaryCsv(trades);
+  const fullPayload = {
+    exportedAt: new Date().toISOString(),
+    strategy: {
+      timeframe: "BTC 1h",
+      minCheapPrice: MIN_CHEAP_PRICE,
+      maxCheapPrice: MAX_CHEAP_PRICE,
+      maxBtcDistance: MAX_BTC_DISTANCE,
+      entryMinSeconds: ENTRY_MIN_SECONDS,
+      entryMaxSeconds: ENTRY_MAX_SECONDS,
+      fixedBetUsdc: FIXED_BET_USDC,
+      takeProfitBid: TAKE_PROFIT_BID,
+    },
+    summary: {
+      initialBalance: INITIAL_BALANCE,
+      virtualBalance: Number(stats.virtualBalance.toFixed(2)),
+      lockedCost: Number(lockedCost.toFixed(2)),
+      netPnl,
+      wins: stats.wins,
+      losses: stats.losses,
+      winRatePct: winRate,
+      missedFills: stats.missedFills,
+      recordedTradesCount: trades.length,
+      hourlyResearchCount: stats.hourlyResearch.length,
+    },
+    trades,
+    hourlyResearch: stats.hourlyResearch,
+  };
+
+  const jsonContent = JSON.stringify(fullPayload, null, 2);
+  await sendTelegramDocument(
+    `polymarket_1h_summary_${dateTag}.csv`,
+    csvContent,
+    "text/csv",
+    `📊 סיכום BTC 1h (${trades.length} עסקאות) | יתרה: $${stats.virtualBalance.toFixed(2)}`
+  );
+  await sendTelegramDocument(
+    `polymarket_1h_full_${dateTag}.json`,
+    jsonContent,
+    "application/json",
+    `🗂️ נתונים מלאים BTC 1h (${trades.length} עסקאות, ${stats.hourlyResearch.length} שעות במחקר)`
+  );
 }
 
 function connectBinanceWS() {
@@ -648,17 +821,31 @@ async function settleExpiredPosition(pos) {
   const peakVal = pos.peakBid || pos.limitPrice;
   const lowVal = pos.lowBid || pos.limitPrice;
 
+  const netPnlActual = won ? Number((pos.shares - pos.cost).toFixed(2)) : Number((-pos.cost).toFixed(2));
   saveRecordedTrade({
+    id: pos.id || `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     window: pos.window,
     side: pos.side,
     limitPrice: pos.limitPrice,
     shares: pos.shares,
     cost: pos.cost,
+    entryMin: pos.entryMin ?? null,
+    btcDiffAtEntry: pos.btcDiffAtEntry ?? null,
+    absBtcDiffAtEntry: pos.absBtcDiffAtEntry ?? null,
+    filledMin: pos.filledMin ?? null,
+    absBtcDiffAtFill: pos.absBtcDiffAtFill ?? null,
     won,
+    finalWonIfHeld: won,
     exitedEarlyAt65: false,
+    exitElapsedSec: null,
     actualNetProceeds65: 0,
-    peakBid: peakVal,
-    lowBid: lowVal,
+    peakBid: Number(peakVal.toFixed(3)),
+    lowBid: Number(lowVal.toFixed(3)),
+    postExitPeakBid: null,
+    postExitLowBid: null,
+    touched80After65: false,
+    passiveComplete: true,
+    netPnlActual,
     bidSeries: pos.bidSeries && pos.bidSeries.length > 0 ? pos.bidSeries : [{ elapsedSec: 1800, bid: pos.limitPrice }],
   });
 
@@ -700,6 +887,41 @@ async function runBotLoop() {
     const bucketEndSec = currentBucketStart + BUCKET_SECONDS;
     const secondsLeft = bucketEndSec - nowSec;
     const elapsedSec = nowSec - currentBucketStart;
+
+    if (pendingPostExitTrackers.length > 0) {
+      const stillPending = [];
+      for (const tr of pendingPostExitTrackers) {
+        if (nowSec >= tr.bucketEndSec) {
+          const openPrice = await getBucketOpenPrice(tr.bucketStartSec);
+          const closePrice = await getLiveBtcPrice();
+          const isUpWinner = closePrice !== null && openPrice !== null ? closePrice >= openPrice : true;
+          const finalWon = (tr.side === "UP" && isUpWinner) || (tr.side === "DOWN" && !isUpWinner);
+          tr.record.postExitPeakBid = tr.postExitPeakBid !== null ? Number(tr.postExitPeakBid.toFixed(3)) : null;
+          tr.record.postExitLowBid = tr.postExitLowBid !== null ? Number(tr.postExitLowBid.toFixed(3)) : null;
+          tr.record.touched80After65 = tr.touched80After65;
+          tr.record.finalWonIfHeld = finalWon;
+          tr.record.passiveComplete = true;
+        } else {
+          if (Date.now() - tr.lastPollMs >= 15000) {
+            tr.lastPollMs = Date.now();
+            const postBook = await getFullOrderBook(tr.tokenId);
+            if (postBook && postBook.bestBid > 0) {
+              if (tr.postExitPeakBid === null || postBook.bestBid > tr.postExitPeakBid) {
+                tr.postExitPeakBid = postBook.bestBid;
+              }
+              if (tr.postExitLowBid === null || postBook.bestBid < tr.postExitLowBid) {
+                tr.postExitLowBid = postBook.bestBid;
+              }
+              if (postBook.bestBid >= 0.80) {
+                tr.touched80After65 = true;
+              }
+            }
+          }
+          stillPending.push(tr);
+        }
+      }
+      pendingPostExitTrackers = stillPending;
+    }
 
     if (currentHourTracker && currentHourTracker.bucketStartSec !== currentBucketStart) {
       const finishedTracker = currentHourTracker;
@@ -743,6 +965,9 @@ async function runBotLoop() {
           activePosition.peakBid = Math.max(book.bestBid, activePosition.limitPrice);
           activePosition.lowBid = Math.min(book.bestBid > 0 ? book.bestBid : activePosition.limitPrice, activePosition.limitPrice);
           activePosition.bidSeries = [{ elapsedSec, bid: Number(book.bestBid.toFixed(3)) }];
+          activePosition.filledMin = Number((elapsedSec / 60).toFixed(2));
+          activePosition.absBtcDiffAtFill =
+            btcNow && btcOpen ? Number(Math.abs(btcNow - btcOpen).toFixed(2)) : null;
           tracker.actionStatus = "ENTERED_FILLED";
 
           const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
@@ -793,18 +1018,43 @@ async function runBotLoop() {
         if (netProfit >= 0) stats.wins++;
         else stats.losses++;
 
-        saveRecordedTrade({
+        const exitedRecord = {
+          id: activePosition.id || `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           window: activePosition.window,
           side: activePosition.side,
           limitPrice: activePosition.limitPrice,
           shares: activePosition.shares,
           cost: activePosition.cost,
+          entryMin: activePosition.entryMin ?? null,
+          btcDiffAtEntry: activePosition.btcDiffAtEntry ?? null,
+          absBtcDiffAtEntry: activePosition.absBtcDiffAtEntry ?? null,
+          filledMin: activePosition.filledMin ?? null,
+          absBtcDiffAtFill: activePosition.absBtcDiffAtFill ?? null,
           won: true,
+          finalWonIfHeld: null,
           exitedEarlyAt65: true,
+          exitElapsedSec: elapsedSec,
           actualNetProceeds65: netProceeds,
-          peakBid: Math.max(activePosition.peakBid || 0, book.bestBid),
-          lowBid: activePosition.lowBid || activePosition.limitPrice,
+          peakBid: Number(Math.max(activePosition.peakBid || 0, book.bestBid).toFixed(3)),
+          lowBid: Number((activePosition.lowBid || activePosition.limitPrice).toFixed(3)),
+          postExitPeakBid: Number(book.bestBid.toFixed(3)),
+          postExitLowBid: Number(book.bestBid.toFixed(3)),
+          touched80After65: book.bestBid >= 0.80,
+          passiveComplete: false,
+          netPnlActual: Number(netProfit.toFixed(2)),
           bidSeries: activePosition.bidSeries,
+        };
+        saveRecordedTrade(exitedRecord);
+        pendingPostExitTrackers.push({
+          record: exitedRecord,
+          tokenId: activePosition.tokenId,
+          side: activePosition.side,
+          bucketStartSec: activePosition.bucketStartSec,
+          bucketEndSec: activePosition.bucketEndSec,
+          postExitPeakBid: book.bestBid,
+          postExitLowBid: book.bestBid,
+          touched80After65: book.bestBid >= 0.80,
+          lastPollMs: Date.now(),
         });
 
         const sideLabel = activePosition.side === "UP" ? "עלייה ⬆️" : "ירידה ⬇️";
@@ -881,6 +1131,7 @@ async function runBotLoop() {
       const potentialProfit = Number((shares - totalCost).toFixed(2));
 
       activePosition = {
+        id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         bucketStartSec: currentBucketStart,
         bucketEndSec,
         window: windowLabel,
@@ -889,6 +1140,11 @@ async function runBotLoop() {
         limitPrice,
         shares,
         cost: totalCost,
+        entryMin: Number((elapsedSec / 60).toFixed(2)),
+        btcDiffAtEntry: Number((btcNow - btcOpen).toFixed(2)),
+        absBtcDiffAtEntry: Number(Math.abs(btcNow - btcOpen).toFixed(2)),
+        filledMin: null,
+        absBtcDiffAtFill: null,
         orderId: order.orderID,
         filled: false,
         touchTicks: 0,
@@ -1239,9 +1495,23 @@ function isWinRateQuery(text) {
   return clean.includes("אחוז") && (clean.includes("הצלחה") || clean.includes("ניצחון") || clean.includes("זכייה"));
 }
 
+function isExportQuery(text) {
+  const clean = text.trim().toLowerCase();
+  return (
+    clean === "ייצוא" ||
+    clean === "ייצא" ||
+    clean === "export" ||
+    clean === "/export" ||
+    clean === "csv" ||
+    clean.includes("ייצוא נתונים") ||
+    clean.includes("תוציא קובץ") ||
+    clean.includes("דוח csv")
+  );
+}
+
 async function askGemini(userQuestion) {
   if (!GEMINI_KEY) {
-    return "⚠️ לא מוגדר GEMINI_API_KEY ב-Railway. לשליפת נתונים שלח 'מה המצב', 'בדיקת היסטוריה' או 'מחקר שעות'.";
+    return "⚠️ לא מוגדר GEMINI_API_KEY ב-Railway. לשליפת נתונים שלח 'מה המצב', 'בדיקת היסטוריה', 'מחקר שעות' או 'ייצוא'.";
   }
 
   const totalTrades = stats.wins + stats.losses;
@@ -1302,7 +1572,7 @@ async function pollTelegram() {
           "🎣 בוט Polymarket קצוות זולים — שעתי (BTC 1h + מחקר שעות) מחובר!\n" +
             `• טווח קנייה: $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} | פער BTC מקס': ±$${MAX_BTC_DISTANCE}\n` +
             `• סיכון קבוע: $${FIXED_BET_USDC.toFixed(2)} לעסקה.\n` +
-            "• פקודות: 'מה המצב' לדוח מלא, 'בדיקת היסטוריה' למסלול עסקאות, 'מחקר שעות' לניתוח כל שעה עגולה."
+            "• פקודות: 'מה המצב' לדוח מלא, 'בדיקת היסטוריה' למסלול עסקאות, 'מחקר שעות' לניתוח כל שעה עגולה, 'ייצוא' לקבצי CSV/JSON."
         );
         if (msg.text === "/start") continue;
       }
@@ -1318,6 +1588,11 @@ async function pollTelegram() {
       if (txt === "המשך" || txt.toLowerCase() === "resume") {
         isPaused = false;
         await sendTelegram("▶️ הבוט השעתי חזר לסרוק קצוות זולים במצב מחמיר.");
+        continue;
+      }
+
+      if (isExportQuery(txt)) {
+        await sendExportFiles();
         continue;
       }
 
@@ -1359,9 +1634,9 @@ async function start() {
   connectBinanceWS();
   await initPolymarket();
   await sendTelegram(
-    `🚀 בוט קצוות זולים — שעתי (BTC 1h) עלה בגרסה המתוקנת!\n` +
+    `🚀 בוט קצוות זולים — שעתי (BTC 1h) עלה בגרסה המעודכנת!\n` +
       `• טווח יעד: $${MIN_CHEAP_PRICE.toFixed(2)}–$${MAX_CHEAP_PRICE.toFixed(2)} | פער BTC מקס': ±$${MAX_BTC_DISTANCE}\n` +
-      `• פקודות זמינות: 'מה המצב', 'בדיקת היסטוריה', 'מחקר שעות'.`
+      `• פקודות זמינות: 'מה המצב', 'בדיקת היסטוריה', 'מחקר שעות', 'ייצוא'.`
   );
 
   setInterval(runBotLoop, 3000);
